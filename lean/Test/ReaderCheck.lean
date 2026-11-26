@@ -101,6 +101,44 @@ def runWithCases (extra : List (String × Bytes × Option Int)) : IO UInt32 := d
     failed := failed + (← check name (readNumInt64 bs rm width == .error expected))
   checks := checks + 1
   failed := failed + (← check "minimal signed minimum" (readNumInt64 [0,0,0,0,0,0,0,128,128] true 9 == .ok (-9223372036854775808)))
+  -- Cross explicit sign-magnitude encodings with operand limits and minimality.
+  let encodings : List (String × Bytes × Bool × Option Int) :=
+    [("zero", [], true, some 0),
+     ("negative-zero", [128], false, some 0),
+     ("positive-127", [127], true, some 127),
+     ("negative-127", [255], true, some (-127)),
+     ("positive-128", [128, 0], true, some 128),
+     ("negative-128", [128, 128], true, some (-128)),
+     ("padded-positive", [127, 0], false, some 127),
+     ("padded-negative", [127, 128], false, some (-127)),
+     ("minimum-int64", [0,0,0,0,0,0,0,128,128], true, some (-9223372036854775808)),
+     ("past-maximum-int64", [0,0,0,0,0,0,0,128,0], true, none)]
+  for (name, bs, minimal, value) in encodings do
+    for width in [0, 1, 2, 4, 8, 9, 10] do
+      for requireMinimal in [false, true] do
+        let expected : Except NumError Int :=
+          if width < bs.length then .error .overflow
+          else if requireMinimal && !minimal then .error .minencode
+          else match value with
+            | some n => .ok n
+            | none => .error .overflow
+        checks := checks + 1
+        failed := failed + (← check s!"{name} width={width} minimal={requireMinimal}"
+          (readNumInt64 bs requireMinimal width == expected))
+        let limits := { env.params.limits with maxScriptNumLength := width }
+        let operandEnv := { env with requireMinimal, params := { env.params with limits } }
+        let data := List.range 129
+        let s := state [bs, data]
+        let expectedOp : Except ScriptError (List Bytes) := match expected with
+          | .error .overflow => .error .scriptnumOverflow
+          | .error .minencode => .error .scriptnumMinencode
+          | .ok n => if n < 0 || 129 < n then .error .invalidNumberRange
+                     else .ok [data.take n.toNat]
+        for (machine, result) in [("list", Ops.Expansion.left operandEnv s),
+            ("array", (Impl.Expansion.leftI operandEnv (Impl.IState.ofState s)).abs)] do
+          checks := checks + 1
+          failed := failed + (← check s!"{name} width={width} minimal={requireMinimal} left {machine}"
+            (outcome result == expectedOp))
   for (size, n, bad) in [(2147483647, 2147483647, false), (2147483648, 2147483647, false),
                          (2147483648, 2147483648, true), (4294967296, 2147483648, true),
                          (0, 0, false), (0, -1, true), (1, 2, true)] do
